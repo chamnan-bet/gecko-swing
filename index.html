@@ -1,0 +1,1001 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Gecko Swing — Step 1</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background-color: #0b2d34;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+    }
+
+    #gameCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas"></canvas>
+
+  <script>
+    (() => {
+      "use strict";
+
+      /* ======================================================================
+       * 1. CONFIG — All tuning numbers live here
+       * ====================================================================== */
+      const CONFIG = {
+        // Simulation
+        fixedDt: 1 / 60,
+        maxFrameDt: 0.05, // Clamp dt spikes after tab switch
+
+        // Virtual world height (width scales dynamically to fit aspect ratio)
+        worldHeight: 820,
+
+        // Physics & Movement
+        gravity: 1380,
+        airDrag: 0.9985,
+        swingAngularDamping: 0.999,
+        swingForwardBoost: 420,     // Tangential accel boost when swinging forward (+vx)
+        maxSwingSpeed: 1080,
+        minRopeLength: 75,
+        maxRopeLength: 235,
+        tongueMaxRange: 295,        // Max distance to grab a lantern
+        releaseBoostNormal: 1.07,   // Subtle pop on normal release
+        releaseBoostGold: 1.38,     // Strong launch on gold lantern release
+        releaseUpwardKick: -65,     // Tiny upward arc forgiveness on release
+        releaseUpwardKickGold: -155,
+
+        // Gecko
+        geckoRadius: 18,
+        startX: 180,
+        startY: 360,
+
+        // Lanterns
+        lanternRadius: 24,
+        paleBurnTime: 1.0,          // Seconds before pale lantern burns out after grab
+        paleWarnTime: 0.45,         // Flicker intensifies during final portion
+        lanternSpawnAhead: 1200,
+        lanternDespawnBehind: 500,
+
+        // Procedural Generation (guaranteed reachable gaps)
+        gapXMin: 185,
+        gapXMax: 285,
+        lanternYMin: 125,
+        lanternYMax: 345,
+        maxDeltaY: 95,
+        chanceGold: 0.18,
+        chancePale: 0.24,
+
+        // Camera
+        cameraLeadX: 0.34,          // Gecko sits at ~34% from left edge
+        cameraSmooth: 7.5,
+
+        // Juice (Particles & Screen Shake)
+        shakeGold: 8,
+        shakeBurnout: 7,
+        shakeDecay: 28,
+        particleCountGrab: 8,
+        particleCountRelease: 7,
+        particleCountGold: 14,
+        particleCountBurn: 14,
+
+        // Colors (Teal night market palette)
+        colors: {
+          skyTop: "#08242b",
+          skyMid: "#11434c",
+          skyBottom: "#1d5d63",
+          moon: "#fff1cf",
+          moonGlow: "rgba(255, 241, 207, 0.14)",
+          roofFar: "#0b2229",
+          roofNear: "#06151a",
+          lanternRed: "#e64833",
+          lanternRedDark: "#a8291b",
+          lanternGold: "#f7c244",
+          lanternGoldDark: "#c78b18",
+          lanternPale: "#e9ebe4",
+          lanternPaleDark: "#adb5ad",
+          lanternString: "rgba(255, 245, 220, 0.32)",
+          targetRing: "#fff5d6",
+          geckoBody: "#f4d03f",
+          geckoSpot: "#eb7a28",
+          geckoBelly: "#fff3b0",
+          eyeWhite: "#ffffff",
+          eyePupil: "#1a1a1a",
+          tongue: "#ff6b9e",
+          hudText: "#fff4d9",
+          hudSub: "rgba(255, 244, 217, 0.72)",
+          overlayBg: "rgba(6, 21, 26, 0.56)"
+        }
+      };
+
+      /* ======================================================================
+       * 2. STATE — Pure game data (no canvas calls here)
+       * ====================================================================== */
+      const state = {
+        mode: "playing", // "playing" | "paused" | "gameover"
+        inputHeld: false,
+        hasSwungOnce: false,
+        hintAlpha: 1,
+        time: 0,
+
+        // World metrics (updated on resize)
+        viewWidth: 460,
+        viewHeight: CONFIG.worldHeight,
+        scale: 1,
+
+        // Camera & juice
+        cameraX: 0,
+        shakeTime: 0,
+        shakePower: 0,
+
+        // Score / stats for Step 1
+        distanceMeters: 0,
+        swingsCount: 0,
+
+        // Gecko physics
+        gecko: {
+          x: CONFIG.startX,
+          y: CONFIG.startY,
+          vx: 0,
+          vy: 0,
+          angle: 0,
+          facing: 1,
+          attachedId: null,
+          ropeLength: 0,
+          angularVel: 0,
+          ropeAngle: 0 // Angle from lantern down to gecko (0 = straight down, +right, -left)
+        },
+
+        // Entities
+        lanterns: [],
+        nextLanternId: 1,
+        targetLanternId: null,
+        particles: [],
+
+        // Background decorative silhouettes (deterministic per run)
+        roofsFar: [],
+        roofsNear: [],
+        stars: []
+      };
+
+      /* ======================================================================
+       * 3. GAME RULES & PHYSICS — Strictly separated from drawing
+       * ====================================================================== */
+      function randRange(min, max) {
+        return min + Math.random() * (max - min);
+      }
+
+      function clamp(val, min, max) {
+        return Math.max(min, Math.min(max, val));
+      }
+
+      function initBackground() {
+        state.stars = [];
+        for (let i = 0; i < 36; i++) {
+          state.stars.push({
+            x: Math.random(),
+            y: Math.random() * 0.62,
+            r: randRange(0.9, 2.2),
+            phase: Math.random() * Math.PI * 2
+          });
+        }
+      }
+
+      function pickLanternType(index) {
+        // First 2 lanterns are always safe red lanterns
+        if (index < 2) return "red";
+        const r = Math.random();
+        if (r < CONFIG.chanceGold) return "gold";
+        if (r < CONFIG.chanceGold + CONFIG.chancePale) return "pale";
+        return "red";
+      }
+
+      function createLantern(x, y, type) {
+        return {
+          id: state.nextLanternId++,
+          x,
+          y,
+          radius: CONFIG.lanternRadius,
+          type, // "red" | "gold" | "pale"
+          swayPhase: Math.random() * Math.PI * 2,
+          grabbed: false,
+          burnTimer: 0,      // Counts up when pale lantern is grabbed
+          burnedOut: false,
+          grabFlash: 0
+        };
+      }
+
+      function ensureLanternsAhead() {
+        let last = state.lanterns[state.lanterns.length - 1];
+        const neededX = state.cameraX + state.viewWidth + CONFIG.lanternSpawnAhead;
+
+        while (!last || last.x < neededX) {
+          const prevX = last ? last.x : CONFIG.startX + 40;
+          const prevY = last ? last.y : 210;
+
+          // Constrain gap and vertical delta so every next lantern is reachable
+          const gapX = randRange(CONFIG.gapXMin, CONFIG.gapXMax);
+          const nextX = prevX + gapX;
+
+          const deltaY = randRange(-CONFIG.maxDeltaY, CONFIG.maxDeltaY);
+          const nextY = clamp(prevY + deltaY, CONFIG.lanternYMin, CONFIG.lanternYMax);
+
+          const type = pickLanternType(state.nextLanternId);
+          last = createLantern(nextX, nextY, type);
+          state.lanterns.push(last);
+        }
+      }
+
+      function pruneLanternsBehind() {
+        const minX = state.cameraX - CONFIG.lanternDespawnBehind;
+        state.lanterns = state.lanterns.filter(
+          (l) => l.x > minX || l.id === state.gecko.attachedId
+        );
+      }
+
+      function addShake(power) {
+        state.shakePower = Math.max(state.shakePower, power);
+        state.shakeTime = Math.max(state.shakeTime, 0.22);
+      }
+
+      function spawnParticles(x, y, color, count, speedMin = 60, speedMax = 210) {
+        for (let i = 0; i < count; i++) {
+          const a = Math.random() * Math.PI * 2;
+          const sp = randRange(speedMin, speedMax);
+          state.particles.push({
+            x,
+            y,
+            vx: Math.cos(a) * sp,
+            vy: Math.sin(a) * sp,
+            life: randRange(0.25, 0.55),
+            maxLife: 0.55,
+            r: randRange(2.2, 5.2),
+            color
+          });
+        }
+      }
+
+      function findBestLanternInRange() {
+        const gx = state.gecko.x;
+        const gy = state.gecko.y;
+        let best = null;
+        let bestScore = -Infinity;
+
+        for (let i = 0; i < state.lanterns.length; i++) {
+          const l = state.lanterns[i];
+          if (l.burnedOut) continue;
+
+          const dx = l.x - gx;
+          const dy = l.y - gy;
+          const dist = Math.hypot(dx, dy);
+
+          if (dist > CONFIG.tongueMaxRange || dist < 10) continue;
+
+          // Prefer lanterns ahead of the gecko (+dx), while still rewarding closeness
+          const aheadBonus = dx >= -15 ? 180 : -140;
+          const score = aheadBonus + dx * 0.65 - dist * 0.85;
+
+          if (score > bestScore) {
+            bestScore = score;
+            best = l;
+          }
+        }
+        return best;
+      }
+
+      function attachToLantern(lantern, isInitial = false) {
+        if (!lantern || lantern.burnedOut) return;
+
+        const g = state.gecko;
+        g.attachedId = lantern.id;
+        lantern.grabbed = true;
+        lantern.grabFlash = 1;
+
+        const dx = g.x - lantern.x;
+        const dy = g.y - lantern.y;
+        const rawDist = Math.hypot(dx, dy);
+        g.ropeLength = clamp(rawDist, CONFIG.minRopeLength, CONFIG.maxRopeLength);
+
+        // Angle measured from straight down (0, +1)
+        g.ropeAngle = Math.atan2(dx, dy);
+
+        // Convert linear velocity to tangential angular velocity
+        const tx = Math.cos(g.ropeAngle);
+        const ty = -Math.sin(g.ropeAngle);
+        const tangentialVel = g.vx * tx + g.vy * ty;
+        g.angularVel = tangentialVel / g.ropeLength;
+
+        if (!isInitial) {
+          state.swingsCount += 1;
+          state.hasSwungOnce = true;
+          const pColor =
+            lantern.type === "gold"
+              ? CONFIG.colors.lanternGold
+              : lantern.type === "pale"
+              ? CONFIG.colors.lanternPale
+              : CONFIG.colors.tongue;
+          spawnParticles(lantern.x, lantern.y, pColor, CONFIG.particleCountGrab, 50, 170);
+        }
+      }
+
+      function releaseLantern(causedByBurnout = false) {
+        const g = state.gecko;
+        if (g.attachedId === null) return;
+
+        const lantern = state.lanterns.find((l) => l.id === g.attachedId);
+        g.attachedId = null;
+
+        // Convert current angular velocity back to world tangent velocity
+        const tx = Math.cos(g.ropeAngle);
+        const ty = -Math.sin(g.ropeAngle);
+        const speed = g.angularVel * g.ropeLength;
+
+        g.vx = tx * speed;
+        g.vy = ty * speed;
+
+        if (!causedByBurnout && lantern) {
+          if (lantern.type === "gold") {
+            g.vx *= CONFIG.releaseBoostGold;
+            g.vy = g.vy * CONFIG.releaseBoostGold + CONFIG.releaseUpwardKickGold;
+            addShake(CONFIG.shakeGold);
+            spawnParticles(
+              lantern.x,
+              lantern.y,
+              CONFIG.colors.lanternGold,
+              CONFIG.particleCountGold,
+              90,
+              280
+            );
+          } else {
+            g.vx *= CONFIG.releaseBoostNormal;
+            g.vy = g.vy * CONFIG.releaseBoostNormal + CONFIG.releaseUpwardKick;
+            spawnParticles(
+              g.x,
+              g.y,
+              CONFIG.colors.targetRing,
+              CONFIG.particleCountRelease,
+              40,
+              140
+            );
+          }
+        }
+      }
+
+      function resetGame() {
+        state.mode = "playing";
+        state.inputHeld = false;
+        state.hasSwungOnce = false;
+        state.hintAlpha = 1;
+        state.shakeTime = 0;
+        state.shakePower = 0;
+        state.distanceMeters = 0;
+        state.swingsCount = 0;
+        state.particles = [];
+        state.lanterns = [];
+        state.nextLanternId = 1;
+
+        // Place first safe lantern directly above/ahead for an easy, instant start
+        const firstLantern = createLantern(CONFIG.startX + 95, 200, "red");
+        state.lanterns.push(firstLantern);
+
+        const g = state.gecko;
+        g.x = firstLantern.x - 105;
+        g.y = firstLantern.y + 135;
+        g.vx = 250;
+        g.vy = 0;
+        g.attachedId = null;
+        g.angle = 0;
+
+        // Start immediately swinging on the first lantern so the first swing feels alive
+        attachToLantern(firstLantern, true);
+        // Give it a comfortable forward swing velocity
+        g.angularVel = 2.05;
+
+        state.cameraX = g.x - state.viewWidth * CONFIG.cameraLeadX;
+        ensureLanternsAhead();
+        state.targetLanternId = firstLantern.id;
+      }
+
+      function stepPhysics(dt) {
+        if (state.mode !== "playing") return;
+
+        state.time += dt;
+
+        // Fade bottom hint after first swing
+        if (state.hasSwungOnce && state.hintAlpha > 0) {
+          state.hintAlpha = Math.max(0, state.hintAlpha - dt * 2.4);
+        }
+
+        // Screen shake decay
+        if (state.shakeTime > 0) {
+          state.shakeTime = Math.max(0, state.shakeTime - dt);
+          state.shakePower = Math.max(0, state.shakePower - CONFIG.shakeDecay * dt);
+        }
+
+        const g = state.gecko;
+
+        // Update lantern timers (pale burnout & flash decay)
+        for (let i = 0; i < state.lanterns.length; i++) {
+          const l = state.lanterns[i];
+          if (l.grabFlash > 0) l.grabFlash = Math.max(0, l.grabFlash - dt * 4);
+
+          if (l.type === "pale" && l.grabbed && !l.burnedOut) {
+            l.burnTimer += dt;
+            if (l.burnTimer >= CONFIG.paleBurnTime) {
+              l.burnedOut = true;
+              spawnParticles(
+                l.x,
+                l.y,
+                CONFIG.colors.lanternPale,
+                CONFIG.particleCountBurn,
+                70,
+                220
+              );
+              addShake(CONFIG.shakeBurnout);
+              if (g.attachedId === l.id) {
+                releaseLantern(true);
+              }
+            }
+          }
+        }
+
+        // Update targeting highlight
+        const bestTarget = findBestLanternInRange();
+        state.targetLanternId = bestTarget ? bestTarget.id : null;
+
+        // Input handling: hold grabs best lantern, release lets go
+        if (state.inputHeld) {
+          if (g.attachedId === null && bestTarget) {
+            attachToLantern(bestTarget, false);
+          }
+        } else {
+          if (g.attachedId !== null) {
+            releaseLantern(false);
+          }
+        }
+
+        // Gecko physics
+        if (g.attachedId !== null) {
+          const lantern = state.lanterns.find((l) => l.id === g.attachedId);
+          if (!lantern || lantern.burnedOut) {
+            releaseLantern(true);
+          } else {
+            // Pendulum angular acceleration: -(g / L) * sin(theta)
+            let angularAcc = -(CONFIG.gravity / g.ropeLength) * Math.sin(g.ropeAngle);
+
+            // Small forward speed boost when swinging forward
+            if (g.angularVel > 0.15) {
+              angularAcc += (CONFIG.swingForwardBoost / g.ropeLength) * 0.55;
+            }
+
+            g.angularVel += angularAcc * dt;
+            g.angularVel *= CONFIG.swingAngularDamping;
+
+            const maxOmega = CONFIG.maxSwingSpeed / g.ropeLength;
+            g.angularVel = clamp(g.angularVel, -maxOmega, maxOmega);
+
+            g.ropeAngle += g.angularVel * dt;
+
+            // Update gecko world position from pendulum coordinates
+            g.x = lantern.x + Math.sin(g.ropeAngle) * g.ropeLength;
+            g.y = lantern.y + Math.cos(g.ropeAngle) * g.ropeLength;
+
+            // Keep linear velocity mirrored for rendering tilt
+            const tx = Math.cos(g.ropeAngle);
+            const ty = -Math.sin(g.ropeAngle);
+            g.vx = tx * g.angularVel * g.ropeLength;
+            g.vy = ty * g.angularVel * g.ropeLength;
+
+            g.angle = Math.atan2(g.vy, g.vx) * 0.35;
+          }
+        } else {
+          // Free-fall ballistic flight
+          g.vy += CONFIG.gravity * dt;
+          g.vx *= CONFIG.airDrag;
+          g.vy *= CONFIG.airDrag;
+          g.x += g.vx * dt;
+          g.y += g.vy * dt;
+
+          const targetAngle = clamp(Math.atan2(g.vy, Math.max(80, Math.abs(g.vx))) * 0.55, -0.75, 0.85);
+          g.angle += (targetAngle - g.angle) * Math.min(1, dt * 10);
+        }
+
+        // Camera smoothly leads forward
+        const desiredCamX = g.x - state.viewWidth * CONFIG.cameraLeadX;
+        state.cameraX += (desiredCamX - state.cameraX) * Math.min(1, dt * CONFIG.cameraSmooth);
+
+        // Track distance traveled
+        const meters = Math.max(0, Math.floor((g.x - CONFIG.startX) / 28));
+        if (meters > state.distanceMeters) state.distanceMeters = meters;
+
+        // Spawn & clean up lanterns
+        ensureLanternsAhead();
+        pruneLanternsBehind();
+
+        // Update particles
+        for (let i = state.particles.length - 1; i >= 0; i--) {
+          const p = state.particles[i];
+          p.life -= dt;
+          if (p.life <= 0) {
+            state.particles.splice(i, 1);
+          } else {
+            p.x += p.vx * dt;
+            p.y += p.vy * dt;
+            p.vy += 320 * dt;
+          }
+        }
+
+        // Check fall below bottom of screen -> Game Over
+        if (g.y - CONFIG.geckoRadius > state.viewHeight + 35) {
+          state.mode = "gameover";
+          state.inputHeld = false;
+        }
+      }
+
+      /* ======================================================================
+       * 4. RENDERER — Strictly drawing code (reads state only)
+       * ====================================================================== */
+      const canvas = document.getElementById("gameCanvas");
+      const ctx = canvas.getContext("2d");
+
+      function resizeCanvas() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+
+        canvas.width = Math.max(1, Math.floor(w * dpr));
+        canvas.height = Math.max(1, Math.floor(h * dpr));
+        canvas.style.width = `${w}px`;
+        canvas.style.height = `${h}px`;
+
+        state.scale = h / CONFIG.worldHeight;
+        state.viewHeight = CONFIG.worldHeight;
+        state.viewWidth = w / state.scale;
+
+        ctx.setTransform(dpr * state.scale, 0, 0, dpr * state.scale, 0, 0);
+      }
+
+      function drawSkyAndMoon() {
+        const w = state.viewWidth;
+        const h = state.viewHeight;
+
+        const grad = ctx.createLinearGradient(0, 0, 0, h);
+        grad.addColorStop(0, CONFIG.colors.skyTop);
+        grad.addColorStop(0.55, CONFIG.colors.skyMid);
+        grad.addColorStop(1, CONFIG.colors.skyBottom);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+
+        // Subtle twinkling stars
+        for (let i = 0; i < state.stars.length; i++) {
+          const s = state.stars[i];
+          const twinkle = 0.45 + 0.55 * Math.sin(state.time * 2.1 + s.phase);
+          ctx.fillStyle = `rgba(255, 241, 207, ${twinkle * 0.55})`;
+          ctx.beginPath();
+          ctx.arc(s.x * w, s.y * h, s.r, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // Large cream moon
+        const moonX = w * 0.72;
+        const moonY = h * 0.21;
+        const moonR = Math.min(w, h) * 0.145;
+
+        ctx.fillStyle = CONFIG.colors.moonGlow;
+        ctx.beginPath();
+        ctx.arc(moonX, moonY, moonR * 1.48, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = CONFIG.colors.moon;
+        ctx.beginPath();
+        ctx.arc(moonX, moonY, moonR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      function drawRooftopLayer(scrollFactor, baseHeight, stepWidth, color, seedOffset) {
+        const w = state.viewWidth;
+        const h = state.viewHeight;
+        const offsetX = -(state.cameraX * scrollFactor) % stepWidth;
+
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.moveTo(-stepWidth, h + 10);
+
+        const count = Math.ceil(w / stepWidth) + 3;
+        for (let i = -1; i <= count; i++) {
+          const worldIdx = Math.floor((state.cameraX * scrollFactor) / stepWidth) + i;
+          const x = i * stepWidth + offsetX;
+          const hash = Math.abs(Math.sin((worldIdx + seedOffset) * 12.9898) * 43758.5453) % 1;
+          const roofY = h - baseHeight - hash * 68;
+
+          // Stepped night-market silhouette
+          ctx.lineTo(x, roofY + 14);
+          ctx.lineTo(x + stepWidth * 0.18, roofY);
+          ctx.lineTo(x + stepWidth * 0.82, roofY);
+          ctx.lineTo(x + stepWidth, roofY + 14);
+        }
+
+        ctx.lineTo(w + stepWidth * 2, h + 10);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      function drawLantern(l) {
+        if (l.burnedOut) return;
+
+        const isTarget = l.id === state.targetLanternId && state.gecko.attachedId !== l.id;
+        const sway = Math.sin(state.time * 2.2 + l.swayPhase) * 2.2;
+        const lx = l.x + sway;
+        const ly = l.y;
+
+        // Hanging string from top of screen
+        ctx.strokeStyle = CONFIG.colors.lanternString;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(l.x, -10);
+        ctx.lineTo(lx, ly - l.radius * 1.1);
+        ctx.stroke();
+
+        // Targeting highlight ring (always shows next lantern that will be grabbed)
+        if (isTarget) {
+          const pulse = 1 + 0.08 * Math.sin(state.time * 9);
+          ctx.save();
+          ctx.strokeStyle = CONFIG.colors.targetRing;
+          ctx.lineWidth = 3;
+          ctx.setLineDash([7, 6]);
+          ctx.beginPath();
+          ctx.arc(lx, ly, (l.radius + 13) * pulse, state.time * 1.8, state.time * 1.8 + Math.PI * 2);
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        // Pale lantern burnout flicker
+        let alpha = 1;
+        let flickerScale = 1;
+        if (l.type === "pale" && l.grabbed) {
+          const remaining = Math.max(0, CONFIG.paleBurnTime - l.burnTimer);
+          const urgency = 1 - remaining / CONFIG.paleBurnTime;
+          if (remaining < CONFIG.paleWarnTime) {
+            alpha = 0.45 + 0.55 * Math.sin(state.time * (28 + urgency * 30));
+          } else {
+            alpha = 0.8 + 0.2 * Math.sin(state.time * 18);
+          }
+          flickerScale = 1 - urgency * 0.14;
+        }
+
+        ctx.save();
+        ctx.translate(lx, ly);
+        ctx.globalAlpha = alpha;
+        ctx.scale(flickerScale, flickerScale);
+
+        let bodyColor = CONFIG.colors.lanternRed;
+        let darkColor = CONFIG.colors.lanternRedDark;
+        if (l.type === "gold") {
+          bodyColor = CONFIG.colors.lanternGold;
+          darkColor = CONFIG.colors.lanternGoldDark;
+        } else if (l.type === "pale") {
+          bodyColor = CONFIG.colors.lanternPale;
+          darkColor = CONFIG.colors.lanternPaleDark;
+        }
+
+        // Warm outer glow
+        ctx.fillStyle =
+          l.type === "gold"
+            ? "rgba(247, 194, 68, 0.28)"
+            : l.type === "pale"
+            ? "rgba(233, 235, 228, 0.22)"
+            : "rgba(230, 72, 51, 0.24)";
+        ctx.beginPath();
+        ctx.arc(0, 0, l.radius * 1.65, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Lantern oval body
+        ctx.fillStyle = bodyColor;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, l.radius * 0.96, l.radius * 1.08, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Ribs
+        ctx.strokeStyle = darkColor;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, l.radius * 0.5, l.radius * 1.06, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Top & bottom caps
+        ctx.fillStyle = "#2b1c17";
+        ctx.fillRect(-10, -l.radius * 1.12, 20, 6);
+        ctx.fillRect(-9, l.radius * 0.98, 18, 6);
+
+        // Pale countdown arc ring around lantern when grabbed
+        if (l.type === "pale" && l.grabbed) {
+          const pct = Math.max(0, 1 - l.burnTimer / CONFIG.paleBurnTime);
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 3.5;
+          ctx.beginPath();
+          ctx.arc(0, 0, l.radius + 7, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * pct);
+          ctx.stroke();
+        }
+
+        // Gold sparkle dot
+        if (l.type === "gold") {
+          ctx.fillStyle = "rgba(255,255,255,0.75)";
+          ctx.beginPath();
+          ctx.arc(-6, -7, 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.restore();
+      }
+
+      function drawTongue() {
+        const g = state.gecko;
+        if (g.attachedId === null) return;
+        const l = state.lanterns.find((item) => item.id === g.attachedId);
+        if (!l || l.burnedOut) return;
+
+        const sway = Math.sin(state.time * 2.2 + l.swayPhase) * 2.2;
+        ctx.save();
+        ctx.strokeStyle = CONFIG.colors.tongue;
+        ctx.lineWidth = 5;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(g.x + 8, g.y - 4);
+        ctx.lineTo(l.x + sway, l.y + 4);
+        ctx.stroke();
+
+        // Tongue tip dot
+        ctx.fillStyle = CONFIG.colors.tongue;
+        ctx.beginPath();
+        ctx.arc(l.x + sway, l.y + 4, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawGecko() {
+        const g = state.gecko;
+        ctx.save();
+        ctx.translate(g.x, g.y);
+        ctx.rotate(g.angle);
+
+        // Tail
+        ctx.strokeStyle = CONFIG.colors.geckoBody;
+        ctx.lineWidth = 8;
+        ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(-14, 2);
+        ctx.quadraticCurveTo(-28, 10 + Math.sin(state.time * 12) * 3, -36, 0);
+        ctx.stroke();
+
+        // Body
+        ctx.fillStyle = CONFIG.colors.geckoBody;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, 20, 14, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Soft belly
+        ctx.fillStyle = CONFIG.colors.geckoBelly;
+        ctx.beginPath();
+        ctx.ellipse(2, 6, 12, 6, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Orange spots
+        ctx.fillStyle = CONFIG.colors.geckoSpot;
+        ctx.beginPath();
+        ctx.arc(-8, -5, 4, 0, Math.PI * 2);
+        ctx.arc(0, -7, 3.2, 0, Math.PI * 2);
+        ctx.arc(-14, 1, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Big eye
+        ctx.fillStyle = CONFIG.colors.eyeWhite;
+        ctx.beginPath();
+        ctx.arc(10, -6, 7.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = CONFIG.colors.eyePupil;
+        ctx.beginPath();
+        ctx.arc(12, -6, 4.1, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = "#ffffff";
+        ctx.beginPath();
+        ctx.arc(13.5, -7.8, 1.4, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+      }
+
+      function drawParticles() {
+        for (let i = 0; i < state.particles.length; i++) {
+          const p = state.particles[i];
+          const a = Math.max(0, p.life / p.maxLife);
+          ctx.fillStyle = p.color;
+          ctx.globalAlpha = a;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, p.r * a + 0.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+      }
+
+      function drawHUD() {
+        const w = state.viewWidth;
+        const h = state.viewHeight;
+
+        ctx.save();
+        ctx.fillStyle = CONFIG.colors.hudText;
+        ctx.font = "700 28px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        ctx.textAlign = "left";
+        ctx.fillText(`${state.distanceMeters} m`, 22, 46);
+
+        ctx.fillStyle = CONFIG.colors.hudSub;
+        ctx.font = "600 15px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        ctx.fillText(`Swings: ${state.swingsCount}`, 22, 70);
+
+        // Minimal hint that fades out after first swing
+        if (state.hintAlpha > 0.02 && state.mode === "playing") {
+          ctx.globalAlpha = state.hintAlpha;
+          ctx.fillStyle = CONFIG.colors.hudText;
+          ctx.font = "600 17px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+          ctx.textAlign = "center";
+          ctx.fillText("Hold to Swing", w / 2, h - 42);
+        }
+        ctx.restore();
+      }
+
+      function drawOverlay(title, subtitle) {
+        const w = state.viewWidth;
+        const h = state.viewHeight;
+
+        ctx.save();
+        ctx.fillStyle = CONFIG.colors.overlayBg;
+        ctx.fillRect(0, 0, w, h);
+
+        ctx.fillStyle = CONFIG.colors.hudText;
+        ctx.textAlign = "center";
+        ctx.font = "800 36px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        ctx.fillText(title, w / 2, h / 2 - 14);
+
+        ctx.fillStyle = CONFIG.colors.hudSub;
+        ctx.font = "600 18px -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif";
+        ctx.fillText(subtitle, w / 2, h / 2 + 24);
+        ctx.restore();
+      }
+
+      function render() {
+        drawSkyAndMoon();
+        drawRooftopLayer(0.16, 118, 128, CONFIG.colors.roofFar, 3);
+        drawRooftopLayer(0.32, 62, 104, CONFIG.colors.roofNear, 19);
+
+        ctx.save();
+        let shakeX = 0;
+        let shakeY = 0;
+        if (state.shakeTime > 0 && state.shakePower > 0) {
+          shakeX = (Math.random() - 0.5) * 2 * state.shakePower;
+          shakeY = (Math.random() - 0.5) * 2 * state.shakePower;
+        }
+        ctx.translate(-state.cameraX + shakeX, shakeY);
+
+        for (let i = 0; i < state.lanterns.length; i++) {
+          drawLantern(state.lanterns[i]);
+        }
+        drawTongue();
+        drawGecko();
+        drawParticles();
+
+        ctx.restore();
+
+        drawHUD();
+
+        if (state.mode === "paused") {
+          drawOverlay("Paused", "Tap to Resume");
+        } else if (state.mode === "gameover") {
+          drawOverlay(`${state.distanceMeters} m`, "Tap to Restart");
+        }
+      }
+
+      /* ======================================================================
+       * 5. INPUT & AUTO-PAUSE
+       * ====================================================================== */
+      function handleInputDown(e) {
+        if (e && e.cancelable) e.preventDefault();
+
+        if (state.mode === "gameover") {
+          resetGame();
+          return;
+        }
+        if (state.mode === "paused") {
+          state.mode = "playing";
+          lastTimestamp = performance.now();
+          return;
+        }
+        state.inputHeld = true;
+      }
+
+      function handleInputUp(e) {
+        if (e && e.cancelable) e.preventDefault();
+        state.inputHeld = false;
+      }
+
+      canvas.addEventListener("pointerdown", handleInputDown, { passive: false });
+      window.addEventListener("pointerup", handleInputUp, { passive: false });
+      window.addEventListener("pointercancel", handleInputUp, { passive: false });
+
+      window.addEventListener("keydown", (e) => {
+        if (e.code === "Space") {
+          e.preventDefault();
+          if (!e.repeat) handleInputDown(e);
+        }
+      });
+      window.addEventListener("keyup", (e) => {
+        if (e.code === "Space") {
+          e.preventDefault();
+          handleInputUp(e);
+        }
+      });
+
+      function pauseGame() {
+        if (state.mode === "playing") {
+          state.mode = "paused";
+          state.inputHeld = false;
+        }
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) pauseGame();
+      });
+      window.addEventListener("blur", pauseGame);
+      window.addEventListener("resize", resizeCanvas);
+
+      /* ======================================================================
+       * 6. FIXED-TIMESTEP LOOP (60 fps physics)
+       * ====================================================================== */
+      let lastTimestamp = 0;
+      let accumulator = 0;
+
+      function loop(timestamp) {
+        if (!lastTimestamp) lastTimestamp = timestamp;
+        const frameDt = Math.min((timestamp - lastTimestamp) / 1000, CONFIG.maxFrameDt);
+        lastTimestamp = timestamp;
+
+        if (state.mode === "playing") {
+          accumulator += frameDt;
+          while (accumulator >= CONFIG.fixedDt) {
+            stepPhysics(CONFIG.fixedDt);
+            accumulator -= CONFIG.fixedDt;
+          }
+        }
+
+        render();
+        requestAnimationFrame(loop);
+      }
+
+      // Boot
+      initBackground();
+      resizeCanvas();
+      resetGame();
+      requestAnimationFrame(loop);
+    })();
+  </script>
+</body>
+</html>
