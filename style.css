@@ -1,0 +1,196 @@
+:root {
+  --cream: #fff1dc;
+  --text: #fff4d9;
+  --text-sub: rgba(255, 244, 217, 0.75);
+  --red: #e64833;
+  --red-dark: #a8291b;
+  --pill: rgba(8, 34, 38, 0.72);
+  --shadow: rgba(0, 0, 0, 0.45);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html, body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: #0b2f33;
+  color: var(--text);
+  font-family: Nunito, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-weight: 700;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+/* Chunky display font for headings, numbers and buttons */
+.title,
+.hud-score-value,
+button {
+  font-family: "Lilita One", Impact, sans-serif;
+  font-weight: 400;
+}
+
+button {
+  cursor: pointer;
+  border: 0;
+}
+
+button:focus-visible {
+  outline: 3px solid #fff;
+  outline-offset: 3px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+#gameCanvas {
+  position: fixed;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  touch-action: none;
+  cursor: pointer;
+}
+
+/* ---------- HUD ---------- */
+.hud {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  padding: max(12px, env(safe-area-inset-top)) 14px 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
+.hud-score {
+  text-shadow: 0 1px 4px var(--shadow);
+  transition: opacity 0.3s;
+}
+
+.hud.is-dim .hud-score {
+  opacity: 0.5;
+}
+
+.hud-score-value {
+  font-size: 40px;
+  line-height: 1;
+}
+
+.hud-score-sub {
+  margin-top: 2px;
+  font-size: 14px;
+  color: var(--text-sub);
+}
+
+.hud-buttons {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+  pointer-events: auto;
+}
+
+.pill {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--pill);
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1;
+}
+
+.hud.is-dim .pill,
+.hud:has(#hudScore[hidden]) .pill {
+  opacity: 0.6;
+}
+
+/* ---------- In-game hint ---------- */
+.hint {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 17%;
+  text-align: center;
+  font-size: 18px;
+  text-shadow: 0 1px 6px var(--shadow);
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* ---------- Start / pause / game over screens ---------- */
+.screen {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 0 24px 24vh;
+  text-align: center;
+  background: radial-gradient(ellipse at 50% 45%, rgba(6, 21, 26, 0.5), rgba(6, 21, 26, 0) 65%);
+  cursor: pointer;
+}
+
+.title {
+  font-size: clamp(46px, 13vw, 84px);
+  line-height: 1.05;
+  color: var(--cream);
+  text-shadow: 0 5px 0 var(--red), 0 10px 22px var(--shadow);
+}
+
+.blurb {
+  max-width: 320px;
+  font-size: 16px;
+  line-height: 1.4;
+  text-shadow: 0 1px 4px var(--shadow);
+}
+
+.btn-primary {
+  margin-top: 4px;
+  padding: 12px 40px;
+  border-radius: 10px;
+  background: var(--red);
+  color: #fff;
+  font-size: 24px;
+  line-height: 1;
+  box-shadow: 0 4px 0 var(--red-dark), 0 10px 24px rgba(0, 0, 0, 0.3);
+  transition: transform 0.08s, box-shadow 0.08s, opacity 0.2s;
+}
+
+.btn-primary:active {
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 var(--red-dark), 0 6px 16px rgba(0, 0, 0, 0.3);
+}
+
+/* Shown faded during the short post-game-over input lockout */
+.btn-primary.is-waiting {
+  opacity: 0.35;
+}
+
+.small {
+  font-size: 14px;
+  color: var(--text-sub);
+  text-shadow: 0 1px 4px var(--shadow);
+}
