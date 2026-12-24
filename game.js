@@ -27,6 +27,16 @@
     releaseUpwardKick: -65,     // Tiny upward arc forgiveness on release
     releaseUpwardKickGold: -155,
 
+    // Skill bonuses
+    perfectAngleMin: 0.5,       // Rope angle window (radians past straight down, swinging forward)...
+    perfectAngleMax: 1.1,       // ...that launches the gecko up and ahead at roughly 30–60°
+    perfectMinSpeed: 360,       // Lazy swings don't count
+    perfectBoost: 1.08,         // Extra speed on top of the normal release boost
+    perfectPoints: 2,
+    nearMissPoints: 3,
+    soupSaveHeight: 175,        // Grabbing a lantern this close above the soup is a close call
+    batNearMargin: 32,          // Passing a bat within hit radius + this is a close call
+
     // Gecko
     geckoRadius: 18,
     startX: 180,
@@ -142,6 +152,8 @@
       bat: "#0a1f25",
       batEye: "#ffd23e",
       floatText: "#ffffff",
+      floatPerfect: "#f7c244",
+      floatClose: "#ff9b85",
       spoon: "#f3eee2",
       spoonShade: "#cfc7b4",
       spoonStripe: "#4f7fb0",
@@ -174,11 +186,14 @@
     shakeTime: 0,
     shakePower: 0,
 
-    // Score: metres travelled + points from moths (chain bonus)
+    // Score: metres travelled + points from moths (chain bonus) + skill bonuses
     distanceMeters: 0,
     swingsCount: 0,
     mothsEaten: 0,
     mothPoints: 0,
+    bonusPoints: 0,     // Perfect releases and close calls
+    perfects: 0,
+    closeCalls: 0,
     chain: 0,
     chainTimer: 0,
     bestScore: 0,
@@ -299,6 +314,11 @@
       playTone("sine", 90, 220, 0.2, 0.35, 0.35);
       playNoise("lowpass", 900, 200, 0.45, 0.35);
     },
+    perfect: () => {
+      playTone("triangle", 784, 784, 0.1, 0.3);
+      playTone("triangle", 1175, 1175, 0.22, 0.3, 0.06);
+    },
+    closeCall: () => playTone("sine", 440, 990, 0.2, 0.3),
     newBest: () =>
       [523, 659, 784, 1047].forEach((f, i) => playTone("square", f, f, 0.16, 0.14, i * 0.09))
   };
@@ -502,8 +522,8 @@
     }
   }
 
-  function spawnFloatText(x, y, text) {
-    state.particles.push({ x, y, vx: 0, vy: -60, life: 0.8, maxLife: 0.8, text });
+  function spawnFloatText(x, y, text, color = CONFIG.colors.floatText) {
+    state.particles.push({ x, y, vx: 0, vy: -60, life: 0.8, maxLife: 0.8, text, color });
   }
 
   function updateParticles(dt) {
@@ -521,7 +541,7 @@
   }
 
   function currentScore() {
-    return state.distanceMeters + state.mothPoints;
+    return state.distanceMeters + state.mothPoints + state.bonusPoints;
   }
 
   function findBestLanternInRange() {
@@ -592,6 +612,8 @@
       spawnParticles(lantern.x, lantern.y, pColor, CONFIG.particleCountGrab, 50, 170);
       SFX.grab();
       haptic(12);
+      // Saved at the last moment, just above the soup
+      if (g.y > CONFIG.soupY - CONFIG.soupSaveHeight) awardCloseCall(g.x, g.y);
     }
   }
 
@@ -639,7 +661,32 @@
         );
         SFX.release();
       }
+
+      // Letting go on the forward upswing launches up and ahead: reward that timing
+      const isPerfect =
+        g.angularVel > 0 &&
+        speed >= CONFIG.perfectMinSpeed &&
+        g.ropeAngle >= CONFIG.perfectAngleMin &&
+        g.ropeAngle <= CONFIG.perfectAngleMax;
+      if (isPerfect) {
+        g.vx *= CONFIG.perfectBoost;
+        g.vy *= CONFIG.perfectBoost;
+        state.perfects += 1;
+        state.bonusPoints += CONFIG.perfectPoints;
+        spawnParticles(g.x, g.y, CONFIG.colors.lanternGold, 8, 60, 200);
+        spawnFloatText(g.x, g.y - 30, `Perfect! +${CONFIG.perfectPoints}`, CONFIG.colors.floatPerfect);
+        SFX.perfect();
+        haptic(18);
+      }
     }
+  }
+
+  function awardCloseCall(x, y) {
+    state.closeCalls += 1;
+    state.bonusPoints += CONFIG.nearMissPoints;
+    spawnFloatText(x, y - 30, `Close call! +${CONFIG.nearMissPoints}`, CONFIG.colors.floatClose);
+    SFX.closeCall();
+    haptic(15);
   }
 
   function fallIntoSoup() {
@@ -700,6 +747,9 @@
     state.swingsCount = 0;
     state.mothsEaten = 0;
     state.mothPoints = 0;
+    state.bonusPoints = 0;
+    state.perfects = 0;
+    state.closeCalls = 0;
     state.chain = 0;
     state.chainTimer = 0;
     state.stunTime = 0;
@@ -910,10 +960,20 @@
       return false;
     });
 
-    // Bats bob up and down; touching one knocks the gecko loose
+    // Bats bob up and down; touching one knocks the gecko loose, skimming past one pays
     for (const b of state.bats) {
       b.y = b.y0 + Math.sin(state.time * 2 + b.phase) * CONFIG.batBobRange;
-      if (!b.hit && Math.hypot(b.x - g.x, b.y - g.y) < CONFIG.batHitRadius) hitBat(b);
+      if (b.hit || b.passed) continue;
+      const dist = Math.hypot(b.x - g.x, b.y - g.y);
+      if (dist < CONFIG.batHitRadius) {
+        hitBat(b);
+        continue;
+      }
+      b.minDist = Math.min(b.minDist ?? Infinity, dist);
+      if (g.x > b.x + CONFIG.batHitRadius) {
+        b.passed = true;
+        if (b.minDist < CONFIG.batHitRadius + CONFIG.batNearMargin) awardCloseCall(g.x, g.y);
+      }
     }
 
     if (g.y > CONFIG.soupY) {
@@ -1560,7 +1620,7 @@
       const a = Math.max(0, p.life / p.maxLife);
       if (p.text) {
         ctx.globalAlpha = Math.min(1, a * 2);
-        ctx.fillStyle = CONFIG.colors.floatText;
+        ctx.fillStyle = p.color;
         ctx.font = '28px "Lilita One", sans-serif';
         ctx.textAlign = "center";
         ctx.fillText(p.text, p.x, p.y);
@@ -1669,7 +1729,9 @@
       setText(ui.overTitle, state.isNewBest ? "New best!" : "Soup’s on");
       setText(
         ui.overText,
-        `${currentScore()} points: ${state.distanceMeters} metres and ${moths}.`
+        state.bonusPoints > 0
+          ? `${currentScore()} points: ${state.distanceMeters} metres, ${moths} and ${state.bonusPoints} skill bonus.`
+          : `${currentScore()} points: ${state.distanceMeters} metres and ${moths}.`
       );
       setText(ui.overBest, `Best ${best}`);
       ui.againBtn.classList.toggle("is-waiting", sinceOver < CONFIG.restartDelay);

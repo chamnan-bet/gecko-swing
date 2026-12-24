@@ -137,6 +137,18 @@ button:focus-visible {
   z-index: 1;
 }
 
+/* ---------- Version tag ---------- */
+.version {
+  position: fixed;
+  left: max(10px, env(safe-area-inset-left));
+  bottom: max(8px, env(safe-area-inset-bottom));
+  font-size: 11px;
+  color: var(--text-sub);
+  opacity: 0.6;
+  pointer-events: none;
+  z-index: 2;
+}
+
 /* ---------- Start / pause / game over screens ---------- */
 .screen {
   position: fixed;
